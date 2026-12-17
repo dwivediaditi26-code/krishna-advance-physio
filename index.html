@@ -94,6 +94,19 @@ tr.clk:hover{background:#f7fafc;cursor:pointer}
 .stmt-head{font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.2px;border-bottom:1px solid var(--line);padding-bottom:5px;margin-bottom:3px}
 .stmt-row .sl-no,.stmt-row .sl-bn{text-align:center;font-weight:700;font-size:12px}
 .stmt-row .sl-date,.stmt-row .sl-id{font-size:12px;white-space:nowrap}
+/* "Mark all dues paid": the patient's unpaid bills as one ticked list (on a phone the Invoice ID column is dropped so the rest fits) */
+.pad-box{border:1px solid var(--line);border-radius:10px;padding:0 12px;max-height:310px;overflow:auto}
+.pad-row{display:grid;grid-template-columns:22px 86px 54px 104px minmax(130px,1fr) 92px;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line);min-width:540px;font-size:12.5px;cursor:pointer}
+.pad-row:last-child{border-bottom:none}
+.pad-row input{width:auto;margin:0}
+.pad-head{font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.2px;position:sticky;top:0;background:#fff;z-index:1}
+.pad-row .pad-no{text-align:center;font-weight:700}
+.pad-row .pad-due{text-align:right;font-weight:700;white-space:nowrap}
+@media(max-width:640px){ /* phone: drop the Invoice ID column and shorten the description so Date, Bill No. and the amount due all fit without sideways scrolling */
+ .pad-row{grid-template-columns:20px 70px 38px minmax(50px,1fr) 76px;gap:6px;min-width:0;font-size:12px}
+ .pad-row>:nth-child(4){display:none}
+ .pad-row>:nth-child(5){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:13px}
 .grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:13px}
 .overlay{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;align-items:flex-start;justify-content:center;padding:40px 20px;z-index:1100;overflow:auto}
@@ -1600,6 +1613,7 @@ function patientView(id,tab){const p=pById(id);const T=tab||"assess";
     </div>`;
    })()}
    <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+    ${(()=>{const d=patientDues(id);return d.length?`<button class="btn sm" onclick="payAllDues('${id}')">✔ Mark all dues paid · ${d.length} bill${d.length>1?"s":""} · ${inr(r2(d.reduce((s,x)=>s+invDue(x),0)))}</button>`:"";})()}
     <button class="btn sm sec" onclick="consultInvForm('${id}')">🩺 Consultation invoice</button>
     <button class="btn sm sec" onclick="walletFormPid('${id}')">💳 Add to wallet</button>
     <button class="btn sm sec" onclick="pkgPayment('${id}')">📦 Pay pkg balance</button>
@@ -3108,6 +3122,7 @@ function markPaid(id){
  openModal(`<div class="modal-h"><h3>Mark Invoice Paid</h3><button class="x" onclick="closeModal()">×</button></div>
  <div class="modal-b">
   <div class="muted" style="margin-bottom:10px">${i.id} · ${inr(total)}</div>
+  ${(()=>{const o=patientDues(i.pid).filter(x=>x.id!==i.id);if(!o.length)return"";return `<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:8px 11px;font-size:12.5px;margin-bottom:10px">${pById(i.pid).name} has <b>${o.length} more unpaid bill${o.length>1?"s":""}</b> (${inr(r2(o.reduce((s,x)=>s+invDue(x),0)))}). <a href="#" onclick="payAllDues('${i.pid}');return false" style="font-weight:700">Mark all ${o.length+1} paid together →</a></div>`;})()}
   <div class="field"><label style="display:flex;align-items:center;gap:7px;font-weight:400"><input type="checkbox" id="mp_split" onchange="splitPayToggle('mp')" style="width:auto"> Split payment (e.g. part cash, part UPI)</label></div>
   <div id="mp_mode_wrap"><div class="field"><label>Payment mode</label><select id="mp_mode"><option>UPI</option><option>Cash</option><option>Card</option><option>Wallet (advance)</option><option>Corporate / Insurance</option></select></div></div>
   <div id="mp_split_wrap" data-total="${total}" style="display:none">
@@ -3136,9 +3151,68 @@ function doMarkPaid(id){
   else i.mode=mode;
   delete i.splitPayments;
  }
- i.status="Paid";i.paidAt=todayISO;if(!i.total){i.total=total;}
+ settleInvoice(i);
  logAudit("Payment received",inr(total)+" via "+i.mode+" for "+i.id,p?p.name:"");
  save();closeModal();render();}
+// Marks one bill as paid in full today. Shared by "Mark paid" and "Mark all dues paid". Given a mode it also sets how it was paid;
+// without one it keeps the mode the caller already set. A part-paid bill's "paid / balance" figures are cleared, so its receipt
+// does not go on showing a balance due after it has been settled.
+function settleInvoice(i,mode){const total=invTotals(i).total;
+ if(mode){i.mode=mode;delete i.splitPayments;}
+ i.status="Paid";i.paidAt=todayISO;if(!i.total)i.total=total;
+ if(i.paid!=null)i.paid=total;delete i.pending;}
+/* ── MARK ALL DUES PAID ─────────────────────────────────────────────────────────────────────────
+   A patient who pays at the end of the month for many sessions billed "Bill later" settles them all in one go: all of the
+   patient's unpaid bills come up ticked, they pick how it was paid, done. Reached from the patient's Billing tab and from the
+   single "Mark paid" window. (Part payment in two modes: tick some bills, settle them, then tick the rest.) */
+const r2=n=>Math.round(n*100)/100;
+function patientDues(pid){ // a patient's unpaid or part-paid bills, oldest first
+ const when=i=>(i.date||"")+" "+(i.time||"");
+ return DB.invoices.map((i,k)=>({i,k})).filter(x=>x.i&&x.i.pid===pid&&(x.i.status==="Pending"||x.i.status==="Partial")&&invDue(x.i)>0)
+  .sort((a,b)=>when(a.i)<when(b.i)?-1:when(a.i)>when(b.i)?1:a.k-b.k).map(x=>x.i);}
+function payAllDues(pid){
+ const p=pById(pid);const dues=patientDues(pid);
+ if(!dues.length){alert((p.name||"This patient")+" has no unpaid bills.");return;}
+ const rows=dues.map(i=>{const first=i.items&&i.items[0];const more=(i.items||[]).length>1?` +${i.items.length-1} more`:"";
+  return `<label class="pad-row"><input type="checkbox" class="pad-chk" value="${i.id}" checked onchange="padRecalc()"><span>${fmtDate(i.date)}</span><span class="pad-no">${billNoOf(i)}</span><span>${i.id}</span><span>${(first?first.d:"")+more}</span><span class="pad-due">${inr(invDue(i))}${i.status==="Partial"?`<div class="muted" style="font-size:10.5px;font-weight:400">balance of ${inr(invTotals(i).total)}</div>`:""}</span></label>`;}).join("");
+ openModal(`<div class="modal-h"><h3>Mark all dues paid — ${p.name}</h3><button class="x" onclick="closeModal()">×</button></div>
+ <div class="modal-b">
+  <div class="muted" style="font-size:12.5px;margin-bottom:8px">${dues.length} unpaid bill${dues.length>1?"s":""}, all ticked. Untick any that the patient has not paid for yet.</div>
+  <div class="pad-box" id="pad_rows" data-pid="${pid}">
+   <label class="pad-row pad-head"><input type="checkbox" id="pad_all" checked onchange="padToggleAll(this.checked)"><span>Date</span><span style="text-align:center">Bill No.</span><span>Invoice ID</span><span>Description</span><span style="text-align:right">Due</span></label>
+   ${rows}
+  </div>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin:10px 0 6px"><span class="muted" id="pad_count"></span><b style="font-size:16px">Total: <span id="pad_total">₹0</span></b></div>
+  <div class="field"><label>Payment mode</label><select id="pad_mode" onchange="padRecalc()"><option>UPI</option><option>Cash</option><option>Card</option><option value="Wallet (advance)">Wallet (advance) — ${inr(p.wallet||0)} available</option><option>Corporate / Insurance</option></select></div>
+  <div id="pad_note" style="font-size:12px;color:var(--danger)"></div>
+ </div>
+ <div class="modal-f"><button class="btn sec" onclick="closeModal()">Cancel</button><button class="btn" id="pad_go" onclick="doPayAllDues('${pid}')">Mark paid</button></div>`,true);
+ padRecalc();}
+function padToggleAll(on){document.querySelectorAll("#pad_rows .pad-chk").forEach(c=>{c.checked=on;});padRecalc();}
+function padRecalc(){
+ const box=document.getElementById("pad_rows");if(!box)return;
+ const rows=[...box.querySelectorAll(".pad-chk")],on=rows.filter(c=>c.checked);
+ const total=r2(on.reduce((s,c)=>{const i=DB.invoices.find(x=>x.id===c.value);return s+(i?invDue(i):0);},0));
+ const all=document.getElementById("pad_all");if(all){all.checked=on.length===rows.length;all.indeterminate=on.length>0&&on.length<rows.length;}
+ document.getElementById("pad_total").textContent=inr(total);
+ document.getElementById("pad_count").textContent=on.length+" of "+rows.length+" bill"+(rows.length>1?"s":"")+" ticked";
+ const go=document.getElementById("pad_go");go.disabled=!on.length;go.textContent=on.length?"Mark "+on.length+" bill"+(on.length>1?"s":"")+" paid · "+inr(total):"Tick at least one bill";
+ const p=pById(box.dataset.pid),note=document.getElementById("pad_note");
+ note.textContent=(document.getElementById("pad_mode").value==="Wallet (advance)"&&(p.wallet||0)<total)?"The wallet has only "+inr(p.wallet||0)+" — not enough for "+inr(total)+". Top it up, tick fewer bills, or pick another payment mode.":"";}
+function doPayAllDues(pid){
+ const p=pById(pid);
+ const ticked=[...document.querySelectorAll("#pad_rows .pad-chk:checked")].map(c=>c.value);
+ const sel=patientDues(pid).filter(i=>ticked.includes(i.id)); // re-read now, so a bill someone else has just settled is not counted twice
+ if(!sel.length){alert("Tick at least one unpaid bill.");return;}
+ const total=r2(sel.reduce((s,i)=>s+invDue(i),0));
+ const pick=document.getElementById("pad_mode").value;
+ if(pick==="Wallet (advance)"&&(p.wallet||0)<total){alert("Wallet balance ("+inr(p.wallet||0)+") is less than "+inr(total)+". Top up the wallet, tick fewer bills, or pick another payment mode.");return;}
+ const mode=pick==="Wallet (advance)"?"Wallet":pick==="Corporate / Insurance"?"Corporate":pick;
+ if(!confirm("Mark "+sel.length+" bill"+(sel.length>1?"s":"")+" as paid — "+inr(total)+" via "+mode+" — for "+p.name+"?"))return;
+ if(pick==="Wallet (advance)")p.wallet=r2((p.wallet||0)-total);
+ sel.forEach(i=>settleInvoice(i,mode));
+ logAudit("Payment received",inr(total)+" via "+mode+" for "+sel.length+" bill"+(sel.length>1?"s":"")+" at once ("+sel[0].id+(sel.length>1?" … "+sel[sel.length-1].id:"")+")",p.name);
+ save();closeModal();render();toast("✓ "+sel.length+" bill"+(sel.length>1?"s":"")+" marked paid — "+inr(total),3500);}
 function payRemind(id){const i=DB.invoices.find(x=>x.id===id);const p=pById(i.pid);sendWA(i.pid,"Payment",inr(invTotals(i).total)+" due — "+i.id,payMsg(p,inr(invTotals(i).total)+" pending for "+i.id));}
 function viewInvoice(id){const i=DB.invoices.find(x=>x.id===id);const p=pById(i.pid);const t=invTotals(i);
  openModal(`<div class="modal-h"><h3>Invoice — ${i.id}</h3><button class="x" onclick="closeModal()">×</button></div>
@@ -5460,6 +5534,7 @@ views.help=function(){
     <li><b>Save session</b> — this only records the clinical details. It does <i>not</i> charge anything yet, and the session shows as unpaid</li>
     <li>To bill it, find that same session and tap <b>💳 End &amp; Pay</b> — set the fee, optionally add a consultation fee or discount, and choose how it's paid</li>
     <li><b>FOC (free of charge):</b> pick <b>FOC</b> as the payment mode on a new invoice, a consultation invoice or a session bill — the service is billed at ₹0, shows an <b>FOC</b> tag, still gets its Bill No. and Invoice ID, and appears on the patient's statement as FOC. It never counts as money due.</li>
+    <li><b>Settling many unpaid bills at once:</b> when a patient pays for a whole month in one go (sessions billed with <b>Bill later</b>), open their profile → <b>Billing</b> tab → <b>✔ Mark all dues paid</b>. Their unpaid bills come up ticked — untick any they have not paid for, choose how they paid, and all of them are marked paid together. The same option appears inside the normal <b>Mark paid</b> window whenever that patient has other unpaid bills.</li>
     <li>Payment options: a single mode (UPI/Cash/Card/Wallet/Package/Corporate/Bill later/FOC), a <b>partial</b> amount now with the rest as balance due, or tick <b>Split payment</b> to divide the bill across more than one mode at once (e.g. ₹500 cash + ₹300 UPI) — the amounts must add up exactly to the bill</li>
    </ol>
    <p class="muted" style="margin-top:8px;font-size:12.5px">Logging and billing are deliberately two separate steps so the same session can never accidentally get billed twice.</p>`,has("treatment")),
